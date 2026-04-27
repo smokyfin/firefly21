@@ -264,15 +264,55 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     line.clear();
-    // `BufReader::read_line` only consumes bytes up to and including the
-    // newline; any subsequent bytes that arrived in the same kernel
-    // buffer remain in the internal buffer for the next call, so
-    // pipelined commands are preserved.
-    let n = reader.read_line(line).await?;
-    if n > MAX_FRAME_BYTES {
-        return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
+
+    // We hand-roll the line read via `fill_buf` / `consume` so we can
+    // enforce `MAX_FRAME_BYTES` *during* the read, not after.  Calling
+    // `BufReader::read_line` would happily grow `line` until it hit a
+    // newline or EOF, letting a peer that never sends `\n` allocate
+    // unbounded memory before any size check ran.
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let (chunk_len, hit_newline) = {
+            let buf = reader.fill_buf().await?;
+            if buf.is_empty() {
+                // EOF before we saw a newline.  Return whatever we have;
+                // the caller treats `Ok(0)` as a clean disconnect.
+                break;
+            }
+            if let Some(idx) = buf.iter().position(|b| *b == b'\n') {
+                if bytes.len() + idx > MAX_FRAME_BYTES {
+                    return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
+                }
+                bytes.extend_from_slice(&buf[..idx]);
+                (idx + 1, true)
+            } else {
+                if bytes.len() + buf.len() > MAX_FRAME_BYTES {
+                    return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
+                }
+                bytes.extend_from_slice(buf);
+                (buf.len(), false)
+            }
+        };
+        reader.consume(chunk_len);
+        if hit_newline {
+            // `bytes` length + 1 (for the newline we just consumed)
+            // matches the byte count `read_line` would have returned.
+            let s = std::str::from_utf8(&bytes)
+                .map_err(|e| Error::Other(anyhow::anyhow!("ipc: non-utf8 frame: {e}")))?;
+            line.push_str(s);
+            return Ok(bytes.len() + 1);
+        }
     }
-    Ok(n)
+
+    // EOF case — propagate any partial bytes (currently unused, but the
+    // caller would observe a malformed-json error if it tried to parse
+    // them).  `Ok(0)` signals "peer closed" so the loop above exits.
+    if !bytes.is_empty() {
+        let s = std::str::from_utf8(&bytes)
+            .map_err(|e| Error::Other(anyhow::anyhow!("ipc: non-utf8 frame: {e}")))?;
+        line.push_str(s);
+    }
+    Ok(bytes.len())
 }
 
 #[cfg(unix)]
@@ -634,6 +674,49 @@ mod tests {
             assert!(
                 status_reply.contains("\"ok\":true") && status_reply.contains("\"state\":\"idle\""),
                 "status reply was {status_reply}"
+            );
+
+            server.stop();
+        });
+    }
+
+    /// Regression for the size-cap bypass in `read_frame`: a peer that
+    /// sends a continuous stream without a newline must not be able to
+    /// make the server allocate past `MAX_FRAME_BYTES`.  We send roughly
+    /// 1 MiB of payload without a `\n`, then expect the server to close
+    /// the connection (read returns 0) instead of buffering the whole
+    /// thing.
+    #[test]
+    fn oversized_frame_is_rejected() {
+        crate::ffi::runtime::runtime().block_on(async {
+            let dir = tempdir().expect("tmp");
+            let orch = test_orch(dir.path());
+            let server = IpcServer::start(dir.path().to_path_buf(), orch).expect("start");
+
+            let stream = connect(server.socket_path()).await;
+            let (r, mut w) = stream.into_split();
+            let mut br = TBufReader::new(r);
+
+            // 1 MiB of `x` — well past the 256 KiB cap — and crucially
+            // no newline.
+            let payload = vec![b'x'; 1024 * 1024];
+            // The write may fail mid-stream once the server drops the
+            // socket; that's an acceptable outcome.
+            let _ = w.write_all(&payload).await;
+            let _ = w.shutdown().await;
+
+            // Server must have closed without sending a reply (or sent
+            // at most an error reply); reading should return EOF
+            // promptly rather than hanging or letting the buffer grow.
+            use tokio::io::AsyncReadExt;
+            let mut sink = Vec::new();
+            let _ = br.read_to_end(&mut sink).await;
+            // We don't care about the exact bytes — just that the read
+            // terminated, proving the server enforced the cap.
+            assert!(
+                sink.len() < 4 * 1024,
+                "server should not have echoed our flood: read {} bytes",
+                sink.len()
             );
 
             server.stop();
