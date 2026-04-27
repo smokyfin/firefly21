@@ -31,6 +31,10 @@ use runtime::runtime;
 /// `Firefly21VpnService` started through JNI.
 pub(crate) static ORCH: OnceCell<Arc<Orchestrator>> = OnceCell::new();
 
+/// Process-wide IPC server, set by [`firefly21_ipc_start`].
+#[cfg(unix)]
+pub(crate) static IPC: OnceCell<crate::ipc::IpcServer> = OnceCell::new();
+
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
 pub unsafe extern "C" fn firefly21_init(app_dir: *const c_char, verbose: c_int) -> c_int {
@@ -377,6 +381,70 @@ pub unsafe extern "C" fn firefly21_ios_pump_drain_outbound(
 pub unsafe extern "C" fn firefly21_ios_pump_stats() -> *mut c_char {
     let s = crate::ios_pump::global().stats();
     cstr_out(serde_json::to_string(&s).unwrap_or_else(|_| "{}".into()))
+}
+
+// ---------------- Unix-domain-socket IPC ---------------------------------
+//
+// Spec-mandated control surface: a Unix listener inside the app-private
+// directory, gated by a per-launch random token.  The C-ABI only needs to
+// expose three things:
+//   * start the listener
+//   * advertise the socket path so platform UI code can connect
+//   * advertise the token path so that same UI code can read it
+//
+// The actual wire protocol lives entirely in [`crate::ipc`] — the FFI is a
+// thin lifecycle handle.
+
+/// Starts the IPC listener.  Returns a JSON object with the socket path
+/// and the token path on success, an error otherwise.  Idempotent: if a
+/// previous call already started the listener, returns the same paths.
+/// Caller must free the returned C string with [`firefly21_string_free`].
+#[allow(clippy::missing_safety_doc)]
+#[no_mangle]
+pub unsafe extern "C" fn firefly21_ipc_start() -> *mut c_char {
+    #[cfg(unix)]
+    {
+        let Some(orch) = ORCH.get().cloned() else {
+            return err("not initialised");
+        };
+        if let Some(server) = IPC.get() {
+            return cstr_out(
+                serde_json::json!({
+                    "ok": true,
+                    "socket": server.socket_path().to_string_lossy(),
+                    "token_path": server.token_path().to_string_lossy(),
+                })
+                .to_string(),
+            );
+        }
+        let app_dir = orch.app_dir().to_path_buf();
+        match crate::ipc::IpcServer::start(app_dir, orch) {
+            Ok(server) => {
+                let payload = serde_json::json!({
+                    "ok": true,
+                    "socket": server.socket_path().to_string_lossy(),
+                    "token_path": server.token_path().to_string_lossy(),
+                });
+                let _ = IPC.set(server);
+                cstr_out(payload.to_string())
+            }
+            Err(e) => err(&e.to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        err("ipc: Unix domain sockets are not supported on this platform")
+    }
+}
+
+/// Stops the IPC listener and removes the socket / token files.  No-op if
+/// the listener was never started.  Mostly used in tests / clean shutdown.
+#[no_mangle]
+pub extern "C" fn firefly21_ipc_stop() {
+    #[cfg(unix)]
+    if let Some(s) = IPC.get() {
+        s.stop();
+    }
 }
 
 /// Frees a C string previously returned by a `firefly21_*` function.

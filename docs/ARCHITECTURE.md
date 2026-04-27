@@ -26,6 +26,7 @@ rust/
       orchestrator.rs    ← session state machine
       tun.rs             ← TUN FD adoption (platform-dependent)
       ffi/               ← C ABI bindings for Flutter
+      ipc.rs             ← Unix-domain-socket control listener
       logging.rs         ← ring buffer + UI tailing
       secure_store.rs    ← random ports / creds, scoped paths
 ```
@@ -75,9 +76,38 @@ permission-restricted JSON blob inside the app-private directory.
 <Application Support>/firefly21/
   profiles/<id>.json         ← user profiles (chmod 600)
   runtime/session.json       ← current session ports/creds (0600, deleted on stop)
+  runtime/control.sock       ← Unix-domain-socket control listener (0600)
+  runtime/control.token      ← per-launch random auth token (0600)
   cache/arti/                ← arti state (directory cache, guard data)
   logs/app.log               ← rotating log, tailed by the UI
 ```
+
+## Control IPC
+
+The Network Service exposes a Unix-domain socket inside the app-private
+`runtime/` directory. The wire protocol is line-delimited JSON and is
+described in detail in [`firefly21-core::ipc`](../rust/firefly21-core/src/ipc.rs).
+Every connection must authenticate with the per-launch token from
+`runtime/control.token` before any orchestration command is accepted; the
+socket itself is `0600` and lives inside a `0700` directory so other apps
+cannot connect even if they know the path.
+
+| Command          | Effect                                              |
+| ---------------- | --------------------------------------------------- |
+| `hello`          | Authenticates the connection.                       |
+| `parse_profile`  | Validates an Xray-style JSON blob.                  |
+| `connect`        | Starts the pipeline against an existing TUN fd.     |
+| `connect_desktop`| Provisions a host TUN and starts the pipeline.      |
+| `disconnect`     | Stops the pipeline (cooperative cancel, 5 s budget).|
+| `status`         | Returns the orchestrator state machine.             |
+| `logs`           | Returns the latest log entries.                     |
+| `logs_clear`     | Drops the in-process log ring.                      |
+
+The same surface is also reachable through the C ABI (Flutter, Kotlin,
+Swift), so Android and iOS keep using the in-process FFI even after the
+IPC listener exists; the listener is the spec-mandated channel for any
+out-of-process consumer (desktop helpers, CLI tools, app-group siblings
+on iOS).
 
 ## Pluggable transport abstraction
 

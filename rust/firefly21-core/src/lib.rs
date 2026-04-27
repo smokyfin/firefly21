@@ -19,6 +19,8 @@ pub mod config;
 pub mod dns;
 pub mod errors;
 pub mod ffi;
+#[cfg(unix)]
+pub mod ipc;
 pub mod logging;
 pub mod orchestrator;
 pub mod secure_store;
