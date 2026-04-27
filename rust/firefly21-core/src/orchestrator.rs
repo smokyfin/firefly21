@@ -74,6 +74,12 @@ impl Orchestrator {
         self.status.lock().clone()
     }
 
+    /// App-private directory the orchestrator operates inside.  Used by
+    /// the IPC server to locate the runtime/ subtree.
+    pub fn app_dir(&self) -> &std::path::Path {
+        &self.app_dir
+    }
+
     fn set(&self, state: SessionState, detail: impl Into<String>, progress: u8) {
         let detail = detail.into();
         tracing::info!(?state, %detail, progress, "state transition");
