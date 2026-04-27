@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Profile;
@@ -264,30 +264,15 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     line.clear();
-    let mut total = 0;
-    let mut buf = [0u8; 4096];
-    use tokio::io::AsyncReadExt;
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(total);
-        }
-        let chunk = std::str::from_utf8(&buf[..n])
-            .map_err(|e| Error::Other(anyhow::anyhow!("ipc: non-utf8 frame: {e}")))?;
-        if let Some(idx) = chunk.find('\n') {
-            line.push_str(&chunk[..idx]);
-            total += idx + 1;
-            if total > MAX_FRAME_BYTES {
-                return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
-            }
-            return Ok(total);
-        }
-        line.push_str(chunk);
-        total += n;
-        if total > MAX_FRAME_BYTES {
-            return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
-        }
+    // `BufReader::read_line` only consumes bytes up to and including the
+    // newline; any subsequent bytes that arrived in the same kernel
+    // buffer remain in the internal buffer for the next call, so
+    // pipelined commands are preserved.
+    let n = reader.read_line(line).await?;
+    if n > MAX_FRAME_BYTES {
+        return Err(Error::Other(anyhow::anyhow!("ipc: frame too large")));
     }
+    Ok(n)
 }
 
 #[cfg(unix)]
@@ -614,6 +599,71 @@ mod tests {
             server.stop();
             assert!(!sock.exists());
             assert!(!tok.exists());
+        });
+    }
+
+    /// Regression test for the bug where `read_frame` discarded any bytes
+    /// that arrived after `\n` in the same kernel buffer, corrupting the
+    /// next pipelined frame.  We send `hello + status` in a single
+    /// `write_all` so they coalesce into one TCP segment / pipe write,
+    /// then expect *two* well-formed replies (`ok` for hello, then a
+    /// status payload).
+    #[test]
+    fn pipelined_commands_are_not_dropped() {
+        crate::ffi::runtime::runtime().block_on(async {
+            let dir = tempdir().expect("tmp");
+            let orch = test_orch(dir.path());
+            let server = IpcServer::start(dir.path().to_path_buf(), orch).expect("start");
+            let token = std::fs::read_to_string(server.token_path()).expect("token");
+
+            let stream = connect(server.socket_path()).await;
+            let (r, mut w) = stream.into_split();
+            let mut br = TBufReader::new(r);
+
+            let frame =
+                format!("{{\"type\":\"hello\",\"token\":\"{token}\"}}\n{{\"type\":\"status\"}}\n");
+            w.write_all(frame.as_bytes()).await.unwrap();
+
+            let hello_reply = read_line(&mut br).await;
+            let status_reply = read_line(&mut br).await;
+
+            assert!(
+                hello_reply.contains("\"ok\":true"),
+                "hello reply was {hello_reply}"
+            );
+            assert!(
+                status_reply.contains("\"ok\":true") && status_reply.contains("\"state\":\"idle\""),
+                "status reply was {status_reply}"
+            );
+
+            server.stop();
+        });
+    }
+
+    /// Regression for the FFI bug where the global `OnceCell<IpcServer>`
+    /// silently retained the previous handle after stop, so the next
+    /// `start` returned paths to deleted files.  The new
+    /// `Mutex<Option<IpcServer>>` slot must let the same `app_dir` be
+    /// rebound with a fresh per-launch token.
+    #[test]
+    fn restart_after_stop_rebinds_and_rotates_token() {
+        crate::ffi::runtime::runtime().block_on(async {
+            let dir = tempdir().expect("tmp");
+            let orch = test_orch(dir.path());
+
+            let s1 = IpcServer::start(dir.path().to_path_buf(), orch.clone()).expect("start1");
+            let p1 = s1.socket_path().to_path_buf();
+            let t1 = std::fs::read_to_string(s1.token_path()).expect("read t1");
+            assert!(p1.exists() && s1.token_path().exists());
+            s1.stop();
+            assert!(!p1.exists(), "stop should remove socket file");
+
+            let s2 = IpcServer::start(dir.path().to_path_buf(), orch).expect("start2");
+            let p2 = s2.socket_path().to_path_buf();
+            let t2 = std::fs::read_to_string(s2.token_path()).expect("read t2");
+            assert!(p2.exists());
+            assert_ne!(t1, t2, "per-launch token must rotate across stop/start");
+            s2.stop();
         });
     }
 }

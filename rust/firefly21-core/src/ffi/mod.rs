@@ -31,9 +31,16 @@ use runtime::runtime;
 /// `Firefly21VpnService` started through JNI.
 pub(crate) static ORCH: OnceCell<Arc<Orchestrator>> = OnceCell::new();
 
-/// Process-wide IPC server, set by [`firefly21_ipc_start`].
+/// Process-wide IPC server slot, populated by [`firefly21_ipc_start`] and
+/// emptied by [`firefly21_ipc_stop`].  We use `Mutex<Option<_>>` (instead of
+/// the simpler `OnceCell`) so that stopping the listener and starting it
+/// again — e.g. between integration test runs, or after the platform code
+/// tears the network service down and back up — actually rebinds the
+/// socket and rotates the auth token.  A `OnceCell` would silently retain
+/// the old, cancelled handle and hand back stale paths to deleted files.
 #[cfg(unix)]
-pub(crate) static IPC: OnceCell<crate::ipc::IpcServer> = OnceCell::new();
+pub(crate) static IPC: parking_lot::Mutex<Option<crate::ipc::IpcServer>> =
+    parking_lot::Mutex::new(None);
 
 #[allow(clippy::missing_safety_doc)]
 #[no_mangle]
@@ -407,7 +414,8 @@ pub unsafe extern "C" fn firefly21_ipc_start() -> *mut c_char {
         let Some(orch) = ORCH.get().cloned() else {
             return err("not initialised");
         };
-        if let Some(server) = IPC.get() {
+        let mut slot = IPC.lock();
+        if let Some(server) = slot.as_ref() {
             return cstr_out(
                 serde_json::json!({
                     "ok": true,
@@ -425,7 +433,7 @@ pub unsafe extern "C" fn firefly21_ipc_start() -> *mut c_char {
                     "socket": server.socket_path().to_string_lossy(),
                     "token_path": server.token_path().to_string_lossy(),
                 });
-                let _ = IPC.set(server);
+                *slot = Some(server);
                 cstr_out(payload.to_string())
             }
             Err(e) => err(&e.to_string()),
@@ -442,8 +450,13 @@ pub unsafe extern "C" fn firefly21_ipc_start() -> *mut c_char {
 #[no_mangle]
 pub extern "C" fn firefly21_ipc_stop() {
     #[cfg(unix)]
-    if let Some(s) = IPC.get() {
-        s.stop();
+    {
+        let server = IPC.lock().take();
+        if let Some(server) = server {
+            server.stop();
+            // `server` (the IpcServer) is dropped here, releasing the
+            // `Drop` impl which is idempotent.
+        }
     }
 }
 
